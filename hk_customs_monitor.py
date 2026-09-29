@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
 """
-港澳海关查获信息监控脚本
-========================
+海关查获信息监控脚本（香港 / 澳门 / 星洲网）
+============================================
 每天定时抓取：
   1) 香港：search.gov.hk 上「海關」相关的政府新闻公报（关键词过滤查获类）
   2) 澳门：customs.gov.mo 海关新闻（按「執法行動」等分类过滤）
+  3) 星洲网（马来西亚）：涉华查获新闻（POST searchapi.sinchew.com.my，见 sinchew_source.py）
 去重后合并推送到个人微信（Server酱 / PushPlus）。
 
 每次运行还会把本次**新发现**的条目按天写成 markdown 存档：
@@ -29,6 +30,16 @@ import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta
+
+# 星洲网（马来西亚）涉华查获信息源 —— 适配器见同目录 sinchew_source.py。
+# 导入失败时不阻塞主流程，其余三个源照常工作。
+try:
+    from sinchew_source import collect_sinchew
+except Exception as _sinchew_import_err:   # noqa: BLE001
+    collect_sinchew = None
+    _SINCHEW_IMPORT_ERROR = _sinchew_import_err
+else:
+    _SINCHEW_IMPORT_ERROR = None
 
 # ---------------------------------------------------------------------------
 # 常量
@@ -103,6 +114,14 @@ DEFAULT_CONFIG = {
     "stheadline_fetch_summary": True,   # 抓文章页 og:description 作为一句话摘要
     "stheadline_summary_limit": 30,     # 最多为多少篇候选文章抓摘要（控制耗时）
     "stheadline_customs_terms": ["海關", "海关"],   # 判定「海关相关」的主题词
+    # ---- 星洲网（马来西亚，涉华查获）----
+    # 检索词必须是**繁体**（接口返回繁体，页面靠前端 opencc 转简体），否则打不中。
+    "sinchew_enabled": True,       # 是否抓取星洲网涉华查获新闻
+    "sinchew_queries": ["海關", "起獲", "走私", "中國"],   # 检索词（繁体）
+    "sinchew_max_pages": 5,        # 每个检索词翻几页（站点上限 20 页 = 200 条）
+    "sinchew_max_age_days": 3,     # 星洲：只保留最近 N 天
+    "sinchew_max_items": 10,       # 星洲：单次推送最多多少条（存档不受此限）
+    "sinchew_keywords": [],        # 留空 = 用适配器内置的涉华+查获词表
     # ---- 推送行为 ----
     "notify_when_empty": False,    # 本次没有新内容时是否也推送一条「今日无更新」
     "snippet_chars": 100,          # 每条摘要截取多少字
@@ -216,7 +235,7 @@ def fetch_page(url, max_tries=4, timeout=60):
             return resp.read().decode("utf-8", "replace")
         except Exception as e:
             last_err = e
-            log("  香港抓取失败（第 %d/%d 次）: %s" % (attempt, max_tries, e))
+            log("  抓取失败（第 %d/%d 次）: %s" % (attempt, max_tries, e))
             time.sleep(5 * attempt)
     raise RuntimeError("多次抓取失败: %s" % last_err)
 
@@ -755,7 +774,7 @@ def update_archive_index(dir_path):
         rows.append((m.group(1), text.count("\n### "), fn))
     rows.sort(reverse=True)
     lines = [
-        "# 港澳海关查获信息 · 存档目录", "",
+        "# 海关查获信息 · 存档目录", "",
         "> 本文件由 hk_customs_monitor.py 自动维护，每次有新内容时刷新。",
         "> 每天一个文件，记录当天**新发现**的查获/检获类信息（同一天内按链接去重）。", "",
         "| 日期 | 条数 | 文件 |", "|---|---:|---|",
@@ -838,7 +857,7 @@ def write_archive(cfg, sections, now):
     body_full = (body + "\n\n" + new_block) if body else new_block
     total = body_full.count("\n### ")
     header = (
-        "# 港澳海关查获信息 · %s\n\n"
+        "# 海关查获信息 · %s\n\n"
         "> 自动存档：每次运行把新抓到的条目追加到这里，同一天内按链接去重。\n"
         "> 本日累计 %d 条；所有日期的目录见 [index.md](%s)。\n\n"
         % (day, total, ARCHIVE_INDEX)
@@ -858,6 +877,7 @@ SECTION_LIMIT_KEYS = {
     "香港海关": "max_items",
     "澳门海关": "macau_max_items",
     "星岛日报": "stheadline_max_items",
+    "星洲日报(涉华)": "sinchew_max_items",
 }
 
 
@@ -974,6 +994,25 @@ def main():
                 log("星岛日报抓取失败: %s" % e)
         else:
             log("星岛日报已停用（stheadline_enabled=false）")
+
+        # ---- 星洲网（马来西亚，涉华查获）----
+        if cfg.get("sinchew_enabled", True):
+            if collect_sinchew is None:
+                # 适配器丢失只跳过，不算抓取失败（避免误判整轮运行失败）
+                log("星洲网已启用，但适配器 sinchew_source.py 导入失败，本次跳过：%s"
+                    % _SINCHEW_IMPORT_ERROR)
+            else:
+                source_total += 1
+                try:
+                    sc_new = collect_sinchew(cfg, seen)
+                    all_new.extend(sc_new)
+                    if sc_new:
+                        sections.append(("星洲日报(涉华)", sc_new))
+                except Exception as e:
+                    source_failed += 1
+                    log("星洲网抓取失败: %s" % e)
+        else:
+            log("星洲网已停用（sinchew_enabled=false）")
 
         log("合计未推送过的新内容: %d 条" % len(all_new))
 

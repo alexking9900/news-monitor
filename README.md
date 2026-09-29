@@ -1,4 +1,4 @@
-# 港澳海关监控 —— 云端部署包
+# 海关查获信息监控（香港 / 澳门 / 星洲网） —— 云端部署包
 
 把这个文件夹里的内容上传到云端，脚本就会**每天自动运行，电脑关机也没关系**。
 
@@ -324,3 +324,61 @@ actions/upload-artifact@v4
 
 - 云端跑通、确认收到推送后，再停用本机的两个计划任务（避免双份推送）。
 - 想两台并行跑一段观察期也可以，只是同一条新闻可能各推一次。
+
+
+---
+
+# 新增数据源：星洲网（马来西亚，涉华查获）
+
+2026-09-29 新增。原有三个源（香港海关 / 澳门海关 / 星岛日报）**逻辑未改动**，只是多挂一个源。
+
+## 它做什么
+
+抓 `sinchew.com.my` 上「来自中国 / 输往中国的货物被查获」的中文新闻，
+与港澳三个源合并成**同一条推送**，并写进**同一份**每日存档（`archive/YYYY-MM-DD.md`）。
+
+## 为什么不能像原来那样用 HTML 抓
+
+星洲搜索页 `https://www.sinchew.com.my/?s=海关` 是**前端渲染**的：
+
+    <div id="post-list"></div>     ← 空的，文章一条都不在 HTML 里
+
+真正取数走页内 `retrieveNews()` 里写死的 Elasticsearch 接口：
+
+    POST https://searchapi.sinchew.com.my/full-search
+    Content-Type: application/json
+    {"id":"a1","params":{"query_string":"海關","query_from":0}}
+      → data.hits.total.value
+        data.hits.hits[i]._source.{post_id, post_title, post_content, post_date}
+
+所以只换「抓取那一层」→ `sinchew_source.py`（POST JSON）；
+管道（去重 / 存档 / 推送 / 并发锁 / Secrets）全部复用原脚本，没动。
+
+## 三个坑（已在适配器里处理）
+
+1. **接口返回繁体**（页面靠前端 opencc 转简体）→ 检索词必须繁体：`海關`、`起獲`、`關稅局`；
+   本地过滤走 `to_simp()` 归一，所以简体词表照样能命中繁体正文。
+2. **每页固定 10 条**（`posts_per_page`），页内 JS 写死 `paged < 20` → 每个检索词最多 200 条。
+3. **结果是 WordPress 短链** `https://www.sinchew.com.my/?p=<post_id>`，用它做去重键最稳。
+
+## 配置（config.json）
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `sinchew_enabled` | `true` | 总开关 |
+| `sinchew_queries` | `["海關","起獲","走私","中國"]` | 检索词，**必须繁体** |
+| `sinchew_max_pages` | `5` | 每个检索词翻几页（上限 20） |
+| `sinchew_max_age_days` | `3` | 只保留最近 N 天 |
+| `sinchew_max_items` | `10` | 单次推送最多几条（存档不受限） |
+| `sinchew_keywords` | `[]` | 留空 = 用内置涉华+查获词表 |
+
+## 自检与探测
+
+    python sinchew_source.py --selftest   # 离线自检（繁简归一 / ES 解析 / 过滤），不需要网络
+    python sinchew_source.py --probe      # 联网确认接口可用，打印命中数与前 3 条
+
+## 推送与存档里的板块名
+
+这个源显示为 **「星洲日报(涉华)」**。
+
+> 注：无第三方依赖，`requirements.txt` 不用改。
