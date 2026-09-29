@@ -122,6 +122,16 @@ DEFAULT_CONFIG = {
     "sinchew_max_age_days": 3,     # 星洲：只保留最近 N 天
     "sinchew_max_items": 10,       # 星洲：单次推送最多多少条（存档不受此限）
     "sinchew_keywords": [],        # 留空 = 用适配器内置的涉华+查获词表
+    # 直连通道在 GitHub runner 上会撞 Cloudflare JS 挑战
+    # （cf-mitigated=challenge，正文 Just a moment...），纯 HTTP 客户端过不去；
+    # 失败会自动切下面的 Google News 兜底，日志会写明本次走的哪条通道。
+    "sinchew_direct_api": True,    # 是否先试直连 searchapi.sinchew.com.my
+    "sinchew_gnews_enabled": True, # 直连失败时是否走 Google News RSS 兜底
+    "sinchew_gnews_queries": ["起获 中国", "查获 走私 中国", "关税局 走私", "海关 查获 中国"],
+    "sinchew_gnews_sources": ["sinchew.com.my"],   # 只保留这些媒体；设 [] 即不限媒体
+    "sinchew_gnews_hl": "zh-CN",
+    "sinchew_gnews_gl": "MY",
+    "sinchew_gnews_ceid": "MY:zh-Hans",
     # ---- 推送行为 ----
     "notify_when_empty": False,    # 本次没有新内容时是否也推送一条「今日无更新」
     "snippet_chars": 100,          # 每条摘要截取多少字

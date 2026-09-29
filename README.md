@@ -382,3 +382,49 @@ actions/upload-artifact@v4
 这个源显示为 **「星洲日报(涉华)」**。
 
 > 注：无第三方依赖，`requirements.txt` 不用改。
+
+
+---
+
+# 星洲源为什么走 Google News 兜底（2026-09-29）
+
+GitHub Actions 上直连星洲的搜索接口拿到的是：
+
+    HTTP 403 | Server=cloudflare | cf-mitigated=challenge | cf-ray=...-IAD
+    <title>Just a moment...</title>
+
+`cf-mitigated: challenge` = **Cloudflare 的 JS 人机挑战**（runner 出口是 Azure 美国机房段，
+`-IAD` = 华盛顿）。这类挑战必须在浏览器里执行 JavaScript、并通过 TLS 指纹校验才能拿到
+`cf_clearance`；**纯 HTTP 客户端（urllib / requests）无论怎么调请求头都过不去**。
+连预热用的搜索页也被挑战，所以拿不到任何 Cookie。同一 Cloudflare 域下的
+`/wp-json`、栏目页也一并被挑战。
+
+因此 `sinchew_source.py` 改成两条腿：
+
+| 通道 | 做法 | 说明 |
+|---|---|---|
+| A 直连 | `POST searchapi.sinchew.com.my/full-search` | 数据最全（带正文与 post_id、原生 URL）。本机/有代理时可用 |
+| B 兜底 | Google News RSS 检索 | Google 索引了星洲的稿，且对 GitHub runner 开放、不会被挑战 |
+
+A 失败或检测到挑战就自动切 B，日志会写明：
+
+    星洲: 数据来自「Google News RSS」，共取回 N 条（跨检索词已去重）
+
+## 相关配置（config.json）
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `sinchew_direct_api` | `true` | 是否先试直连；设为 `false` 可省掉这次必然失败的尝试 |
+| `sinchew_gnews_enabled` | `true` | 是否启用 Google News 兜底 |
+| `sinchew_gnews_queries` | 4 条涉华检索词 | 兜底用的检索式（自动加 `when:Nd` 时间窗） |
+| `sinchew_gnews_sources` | `["sinchew.com.my"]` | **只保留这些媒体**；设成 `[]` 即不限媒体，会一并收进中國報/南洋商报等 |
+| `sinchew_gnews_hl/gl/ceid` | `zh-CN` / `MY` / `MY:zh-Hans` | Google News 的语言与地区 |
+
+> 兜底条目的链接是 Google 的跳转地址（浏览器打开会到原文），
+> 出版商域名记在该条的 `tags` 字段里，便于回溯。
+
+## 想确认通道状态
+
+    python sinchew_probe.py     # 或在 Actions 里跑 Sinchew Probe 工作流
+
+它会实测 6 条通道、打印出版商分布，并在末尾给出该走哪条通道的结论。
