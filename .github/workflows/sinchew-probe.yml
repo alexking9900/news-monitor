@@ -1,0 +1,34 @@
+name: Sinchew Probe
+
+# 一次性诊断工作流：从 GitHub runner 上实测星洲网 6 条可能的取数通道，
+# 用来定位主流程里出现的「星洲抓取失败: HTTP Error 403: Forbidden」。
+#
+# 手动触发：Actions → Sinchew Probe（左侧）→ Run workflow
+# 结果全部打印在运行日志里，不推送、不写状态、不改仓库。
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v7
+
+      - name: 安装 Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: 诊断各取数通道
+        run: python sinchew_probe.py
+
+      - name: 顺带离线自检（确认适配器没被改坏）
+        if: always()
+        run: python sinchew_source.py --selftest

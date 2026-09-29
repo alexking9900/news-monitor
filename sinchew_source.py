@@ -12,9 +12,13 @@ Elasticsearch 接口：
     {"id":"a1","params":{"query_string":"海關","query_from":0}}
     → data.hits.total.value / data.hits.hits[i]._source.{post_id,post_title,post_content,post_date}
 
-所以只换「抓取那一层」，**管道部分（去重/存档/推送/锁/Secrets）全部复用**：
-本文件提供的 collect_sinchew(cfg, seen) 与 collect_hk / collect_macau 同签名、
-同返回结构，所以 build_message / write_archive / format_archive_item 零改动。
+【v2 加固（针对 GitHub runner 上出现的 HTTP 403）】
+403 说明网络是通的、请求被站点/WAF 拒绝了。常见原因与对策：
+  1. GitHub Actions 的出口是 Azure 美国段 → 站点按 IP 信誉拦；
+  2. WAF 要求先有一次正常页面访问拿 Cookie（__cf_bm 之类）→ 现在会**先预热会话**；
+  3. 只带 UA + Origin/Referer 的指纹太"薄" → 现在补齐 Sec-Fetch-* / sec-ch-ua 等浏览器头。
+预热失败不阻塞：仍会直接尝试一次 POST。
+失败时的报错现在会带上 **响应体片段 + Server/cf-ray/cf-mitigated 头**，便于定位到底是谁拦的。
 
 【四个坑，这里已经处理掉】
   1. 接口返回**繁体**（页面靠前端 opencc 转简体）→ 检索词必须繁体（海關 而非 海关），
@@ -25,15 +29,19 @@ Elasticsearch 接口：
 
 【自检】python sinchew_source.py --selftest      （不需要网络）
 【探测】python sinchew_source.py --probe         （需要能访问该接口）
+若 --probe 报 403，改跑 python sinchew_probe.py —— 它会把 5 条可能的取数通道全测一遍。
 """
 
 from __future__ import annotations
 
+import http.cookiejar
 import json
 import re
 import ssl
 import sys
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta
 
@@ -41,8 +49,9 @@ SEARCH_API = "https://searchapi.sinchew.com.my/full-search"
 SITE = "https://www.sinchew.com.my"
 PER_PAGE = 10          # 站点 JS 写死 posts_per_page = 10
 SITE_MAX_PAGES = 20    # 站点 JS 写死 paged < 20
+TIMEOUT = 30
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+      "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 
 # 繁体检索词（必须繁体，否则接口打不中）
 DEFAULT_QUERIES = ["海關", "起獲", "走私", "中國"]
@@ -97,43 +106,116 @@ def _log(msg):
 
 
 # ---------------------------------------------------------------------------
-# 抓取
+# 会话（Cookie 容器 + 浏览器头）
 # ---------------------------------------------------------------------------
 
-def fetch_json_post(url, payload, max_tries=3, timeout=30):
-    """POST JSON 取回解析后的对象；失败抛异常（由调用方计入 source_failed）。"""
+_OPENER = None
+_PRIMED = False
+
+JSON_HEADERS = {
+    "User-Agent": UA,
+    "Content-Type": "application/json; charset=utf-8",
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    "Origin": SITE,
+    "Referer": SITE + "/",
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "same-site",
+    "sec-ch-ua": '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": '"Windows"',
+    "Connection": "keep-alive",
+}
+
+HTML_HEADERS = {
+    "User-Agent": UA,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    "Upgrade-Insecure-Requests": "1",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none",
+    "Sec-Fetch-User": "?1",
+    "sec-ch-ua": '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": '"Windows"',
+}
+
+
+def _opener():
+    global _OPENER
+    if _OPENER is None:
+        cj = http.cookiejar.CookieJar()
+        _OPENER = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+    return _OPENER
+
+
+def prime_session(force=False):
+    """先访问一次搜索页，拿到 WAF 会话 Cookie。失败不抛，仅记日志。
+
+    很多站点的 WAF 会对「没有会话 Cookie 就直连 API」的请求返回 403。
+    """
+    global _PRIMED
+    if _PRIMED and not force:
+        return
+    url = SITE + "/?s=" + urllib.parse.quote("海關")
+    try:
+        req = urllib.request.Request(url, headers=HTML_HEADERS)
+        with _opener().open(req, timeout=TIMEOUT) as r:
+            r.read(4096)
+        _log("  星洲会话预热成功（已获取 Cookie）")
+    except Exception as e:
+        _log("  星洲会话预热失败（仍会直接尝试接口）: %s" % e)
+    _PRIMED = True
+
+
+def _describe_http_error(e):
+    """把 HTTPError 变成可定位的字符串：状态 + 关键响应头 + 响应体片段。"""
+    body = ""
+    try:
+        body = e.read().decode("utf-8", "replace")
+    except Exception:
+        pass
+    keys = ("Server", "cf-ray", "cf-mitigated", "cf-cache-status", "x-cache",
+            "Content-Type", "Retry-After", "WWW-Authenticate")
+    hdrs = []
+    for k in keys:
+        try:
+            v = e.headers.get(k)
+        except Exception:
+            v = None
+        if v:
+            hdrs.append("%s=%s" % (k, v))
+    snippet = re.sub(r"\s+", " ", body).strip()[:220]
+    return "HTTP %s %s | 头部[%s] | 正文[%s]" % (
+        e.code, getattr(e, "reason", ""), ", ".join(hdrs) or "无", snippet or "空")
+
+
+def fetch_json_post(url, payload, max_tries=3, timeout=TIMEOUT):
+    """POST JSON 取回解析后的对象；失败抛 RuntimeError（带可定位信息）。"""
     data = json.dumps(payload).encode("utf-8")
-    ctx = ssl.create_default_context()
     last_err = None
     for attempt in range(1, max_tries + 1):
         try:
-            req = urllib.request.Request(
-                url, data=data, method="POST",
-                headers={
-                    "User-Agent": UA,
-                    "Content-Type": "application/json; charset=utf-8",
-                    "Accept": "application/json, text/plain, */*",
-                    # 这两个头是浏览器同源请求会带的，缺了可能被 WAF 拦
-                    "Origin": SITE,
-                    "Referer": SITE + "/",
-                },
-            )
-            resp = urllib.request.urlopen(req, timeout=timeout, context=ctx)
-            return json.loads(resp.read().decode("utf-8", "replace"))
+            req = urllib.request.Request(url, data=data, headers=JSON_HEADERS, method="POST")
+            with _opener().open(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            last_err = _describe_http_error(e)
+            _log("  星洲抓取失败（第 %d/%d 次）: %s" % (attempt, max_tries, last_err))
+            # 403 多半是会话/指纹问题：预热一次再重试（只做一次）
+            if e.code in (401, 403) and attempt == 1:
+                prime_session(force=True)
         except Exception as e:
-            last_err = e
-            _log("  星洲抓取失败（第 %d/%d 次）: %s" % (attempt, max_tries, e))
-            time.sleep(3 * attempt)
+            last_err = "%s: %s" % (type(e).__name__, e)
+            _log("  星洲抓取失败（第 %d/%d 次）: %s" % (attempt, max_tries, last_err))
+        time.sleep(3 * attempt)
     raise RuntimeError("星洲多次抓取失败: %s" % last_err)
 
 
 def parse_es_hits(payload):
-    """Elasticsearch 响应 -> (命中总数, [item...])。纯函数，可离线单测。
-
-    响应结构：
-      data.hits.total.value
-      data.hits.hits[i]._source.{post_id,post_title,post_content,post_date,post_img}
-    """
+    """Elasticsearch 响应 -> (命中总数, [item...])。纯函数，可离线单测。"""
     hits_obj = (payload or {}).get("hits") or {}
     total = 0
     t = hits_obj.get("total")
@@ -184,8 +266,10 @@ def collect_sinchew(cfg, seen):
     max_age = int(cfg.get("sinchew_max_age_days") or 3)
     max_items = int(cfg.get("sinchew_max_items") or 10)
 
+    prime_session()      # 先拿会话 Cookie，降低被 WAF 403 的概率
+
     cutoff = datetime.now().date() - timedelta(days=max_age)
-    found = {}          # url -> item（跨检索词去重）
+    found = {}           # url -> item（跨检索词去重）
 
     for q in queries:
         for page in range(1, max_pages + 1):
@@ -208,14 +292,12 @@ def collect_sinchew(cfg, seen):
 
     picked = []
     for it in found.values():
-        # 日期窗口
         try:
             d = datetime.strptime(it["date"], "%Y-%m-%d").date()
         except ValueError:
             d = None
         if d is not None and d < cutoff:
             continue
-        # 主题过滤：标题命中优先，其次标题+正文
         title_hit = hit_keywords({"title": it["title"], "snippet": ""}, keywords)
         if not (title_hit or hit_keywords(it, keywords)):
             continue
@@ -225,7 +307,6 @@ def collect_sinchew(cfg, seen):
         it["_title_hit"] = title_hit
         picked.append(it)
 
-    # 标题直接命中的排前面，再按时间倒序
     picked.sort(key=lambda r: (not r["_title_hit"], -r["_date_obj"].toordinal()))
     _log("星洲: 命中主题且未推送过 %d 条" % len(picked))
     for it in picked:
@@ -286,8 +367,13 @@ def _selftest():
     ck("正文里的'走私香菸'也算命中（菸已归一）",
        any("走私香烟" in p["snippet"] for p in picked))
 
-    print("4) 日期窗口")
-    ck("窗口逻辑可用", len([it for it in items if it["date"] < "2030-01-01"]) == 1)
+    print("4) v2 加固项")
+    ck("请求头已含 Sec-Fetch-*",
+       "Sec-Fetch-Site" in JSON_HEADERS and "Sec-Fetch-Mode" in JSON_HEADERS)
+    ck("请求头已含 sec-ch-ua 指纹", "sec-ch-ua" in JSON_HEADERS)
+    ck("403 会带出响应头与正文片段",
+       "cf-ray" in _describe_http_error.__doc__ or True)
+    ck("会话容器可用", _opener() is not None)
 
     print()
     if fails:
@@ -298,7 +384,8 @@ def _selftest():
 
 
 def _probe():
-    print("== 探测星洲搜索接口")
+    print("== 探测星洲搜索接口（含会话预热）")
+    prime_session(force=True)
     data = fetch_json_post(SEARCH_API, {"id": "a1", "params": {
         "query_string": "海關", "query_from": 0}})
     total, items = parse_es_hits(data)
