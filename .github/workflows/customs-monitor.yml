@@ -17,11 +17,6 @@ name: Customs Monitor
 # slot_state.json 记录已完成时段（多 key：{日期}_{HH:MM}），grep 判断。
 # seen_urls.json 的内容级去重仍在，是第二道保险。
 
-on:
-  schedule:
-    - cron: "17 0-15 * * *"   # 心跳①：UTC 0~15 点第 17 分 = HK 08:17~23:17
-    - cron: "47 0-15 * * *"   # 心跳②：与 :17 错开 30 分钟，兜住被丢的那条（HK 08:47~23:47）
-  workflow_dispatch: {}       # 支持在网页上手动点击运行（用于测试）
 
 permissions:
   contents: write           # 需要把 seen_urls.json / monitor.log / slot_state.json / archive 写回仓库
